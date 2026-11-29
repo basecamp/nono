@@ -222,6 +222,8 @@ pub enum ExecStrategy {
 /// All consumers call the predicate methods rather than combining raw flags.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// Every mediation off, for tests that need a policy but not any one field.
+#[cfg_attr(test, derive(Default))]
 pub struct SeccompPolicy {
     /// Route unrecognised openat paths to the user-facing approval backend.
     /// Corresponds to the profile's `security.capability_elevation` flag.
@@ -3149,6 +3151,54 @@ fn run_supervisor_loop(
     result
 }
 
+/// How long the Linux supervisor loop waits in `poll(2)` before it runs its
+/// periodic work (signal relay, pause pipe, startup timeout, orphan reaping)
+/// with nothing ready.
+#[cfg(target_os = "linux")]
+const SUPERVISOR_POLL_TIMEOUT_MS: libc::c_int = 200;
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// A test's own poll timeout for the supervisor loop on its thread.
+    static SUPERVISOR_POLL_TIMEOUT_OVERRIDE_MS: std::cell::Cell<Option<libc::c_int>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+fn supervisor_poll_timeout_ms() -> libc::c_int {
+    SUPERVISOR_POLL_TIMEOUT_MS
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn supervisor_poll_timeout_ms() -> libc::c_int {
+    SUPERVISOR_POLL_TIMEOUT_OVERRIDE_MS
+        .with(std::cell::Cell::get)
+        .unwrap_or(SUPERVISOR_POLL_TIMEOUT_MS)
+}
+
+/// A pidfd for the supervised child, for the supervisor loop's poll set: it
+/// becomes readable when the child exits, so the loop reaps it at once rather
+/// than at the next poll timeout. The child is ours and not yet reaped, so
+/// its pid cannot have been reused. `None` when `pidfd_open` fails (kernels
+/// before 5.3, or a seccomp filter that denies it): the loop then finds the
+/// exit at its next timeout, as it did before.
+#[cfg(target_os = "linux")]
+fn open_child_exit_fd(child: Pid) -> Option<OwnedFd> {
+    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor
+    // (close-on-exec) or -1; it touches no memory of ours.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.as_raw(), 0) };
+    if fd < 0 {
+        debug!(
+            "pidfd_open for the supervised child failed ({}); its exit is seen at the next poll timeout",
+            std::io::Error::last_os_error()
+        );
+        None
+    } else {
+        // SAFETY: pidfd_open returned a fresh descriptor that nothing else owns.
+        Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn run_supervisor_loop_inner(
@@ -3210,6 +3260,11 @@ fn run_supervisor_loop_inner(
     let mut ipc_denials = Vec::new();
     let mut sock_fd_active = true;
     let startup_deadline = startup_timeout.map(|cfg| (Instant::now() + cfg.timeout, cfg));
+    // Nothing else in the poll set need become ready when the child exits
+    // (with no PTY, once the child has closed its end of the supervisor
+    // socket), so without this the exit waits out the poll timeout.
+    let child_exit_fd = open_child_exit_fd(child);
+    let mut child_exit_raw_fd = child_exit_fd.as_ref().map_or(-1, |fd| fd.as_raw_fd());
 
     loop {
         loop_timer.iterations += 1;
@@ -3286,8 +3341,22 @@ fn run_supervisor_loop_inner(
             events: libc::POLLIN,
             revents: 0,
         });
+        // Readable once the child has exited. Nothing below reads it: the
+        // wake alone sends the loop on to the `waitpid` that reaps the child.
+        let child_exit_idx = pfds.len();
+        pfds.push(libc::pollfd {
+            fd: child_exit_raw_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
 
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 200) };
+        let ret = unsafe {
+            libc::poll(
+                pfds.as_mut_ptr(),
+                pfds.len() as libc::nfds_t,
+                supervisor_poll_timeout_ms(),
+            )
+        };
 
         match ret.cmp(&0) {
             std::cmp::Ordering::Greater => {
@@ -3459,7 +3528,25 @@ fn run_supervisor_loop_inner(
             return Ok((status, denials.fs, ipc_denials, denials.url));
         }
 
-        match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
+        let wait_result = waitpid(child, Some(WaitPidFlag::WNOHANG));
+        // The pidfd stays readable from the child's exit until it is reaped.
+        // If it woke the loop and the exit is still not ours to collect (a
+        // tracer collects it first), stop polling it, or every poll would
+        // return at once; the timeout finds the exit, as it did before.
+        if child_exit_raw_fd >= 0
+            && pfds[child_exit_idx].revents != 0
+            && matches!(
+                wait_result,
+                Ok(WaitStatus::StillAlive | WaitStatus::Stopped(..) | WaitStatus::Continued(..))
+            )
+        {
+            debug!(
+                "Supervised child's pidfd is ready but it cannot be reaped yet; polling on the timeout"
+            );
+            child_exit_raw_fd = -1;
+        }
+
+        match wait_result {
             Ok(WaitStatus::StillAlive) => {
                 if let Some((deadline, timeout_cfg)) = startup_deadline
                     && Instant::now() >= deadline
@@ -6885,6 +6972,128 @@ mod orphan_reap_tests {
 
     fn not_a_child() -> Pid {
         Pid::from_raw(i32::MAX)
+    }
+
+    /// The loop wakes when the child exits, not at its poll timeout. With no
+    /// PTY, once the child has closed its end of the supervisor socket, the
+    /// loop keeps running for its other fds (here an idle pipe standing in
+    /// for a seccomp notify fd), and none of them need become ready when the
+    /// child exits. The poll timeout is a minute here, so a loop that only
+    /// finds the exit at its timeout takes that minute; the child's pidfd
+    /// wakes it as soon as the child is gone. It runs alone, as the loop's
+    /// orphan reaper would collect other tests' children.
+    #[test]
+    fn supervisor_loop_wakes_on_child_exit() {
+        isolated(
+            "supervisor_loop_wakes_on_child_exit",
+            supervisor_loop_wakes_on_child_exit_alone,
+        );
+    }
+
+    fn supervisor_loop_wakes_on_child_exit_alone() {
+        use std::os::unix::net::UnixStream;
+
+        struct DenyAll;
+        impl ApprovalBackend for DenyAll {
+            fn request_approval(
+                &self,
+                _req: &nono::supervisor::ApprovalRequest,
+            ) -> nono::Result<ApprovalDecision> {
+                Ok(ApprovalDecision::Denied {
+                    reason: "test".to_string(),
+                })
+            }
+            fn backend_name(&self) -> &str {
+                "deny-all-test"
+            }
+        }
+
+        let (parent_stream, child_stream) = UnixStream::pair()
+            .map_err(|e| format!("socketpair: {e}"))
+            .expect("socketpair failed in test");
+        // Never written: it only keeps the loop running once the socket closes.
+        let (idle_read, _idle_write) = nix::unistd::pipe().expect("pipe failed in test");
+
+        let backend = DenyAll;
+        let sup_cfg = SupervisorConfig {
+            session_socket_auth: false,
+            protected_roots: &[],
+            deny_paths: &[],
+            approval_backend: &backend,
+            session_id: "test-session",
+            attach_initial_client: false,
+            detach_sequence: None,
+            caps: &nono::CapabilitySet::default(),
+            open_url_origins: &[],
+            open_url_allow_localhost: false,
+            audit_recorder: None,
+            network_audit_events: None,
+            proxy_handle: None,
+            redaction_policy: &nono::ScrubPolicy::secure_default(),
+            allow_launch_services_active: false,
+            proxy_port: 0,
+            proxy_bind_ports: Vec::new(),
+            proxy_bind_port_ranges: Vec::new(),
+            network_denial_audit: crate::profile::NetworkDenialAuditLimits::default(),
+            unix_socket_allowlist: &[],
+            seccomp_policy: SeccompPolicy::default(),
+            tool_sandbox_runtime: None,
+        };
+
+        // Fork a child that closes its socket end at once, then exits later,
+        // after the loop has seen the socket close and gone back to poll.
+        // SAFETY: We are in a test; the child only closes, sleeps and _exit()s.
+        match unsafe { fork() } {
+            Ok(ForkResult::Child) => {
+                drop(child_stream);
+                drop(parent_stream);
+                let delay = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 300_000_000,
+                };
+                unsafe {
+                    libc::nanosleep(&delay, std::ptr::null_mut());
+                    libc::_exit(7)
+                };
+            }
+            Ok(ForkResult::Parent { child }) => {
+                // Where pidfd_open is unavailable the loop keeps its old
+                // behavior, waiting out the timeout: nothing to test here.
+                let wakes = open_child_exit_fd(child).is_some();
+                drop(child_stream);
+                let mut sock = SupervisorSocket::from_stream(parent_stream);
+                SUPERVISOR_POLL_TIMEOUT_OVERRIDE_MS.with(|t| t.set(Some(60_000)));
+
+                let started = Instant::now();
+                let result = run_supervisor_loop(
+                    child,
+                    &mut sock,
+                    &sup_cfg,
+                    None,
+                    Some(&idle_read),
+                    None,
+                    &[],
+                    None,
+                    None,
+                    None,
+                    &mut false,
+                );
+                let elapsed = started.elapsed();
+
+                let (status, _, _, _) = result
+                    .map_err(|e| format!("supervisor loop: {e}"))
+                    .expect("supervisor loop failed");
+                match status {
+                    WaitStatus::Exited(_, code) => assert_eq!(code, 7),
+                    other => panic!("unexpected wait status: {other:?}"),
+                }
+                assert!(
+                    !wakes || elapsed < Duration::from_secs(30),
+                    "the loop found the child's exit only at its poll timeout ({elapsed:?})"
+                );
+            }
+            Err(e) => panic!("fork failed: {e}"),
+        }
     }
 
     #[test]
